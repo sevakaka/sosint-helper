@@ -1,15 +1,17 @@
-"""Public-source OSINT search workflows."""
+"""Public-source OSINT search workflows with multiple search providers."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from html import unescape
 from html.parser import HTMLParser
 from typing import Iterable
 from urllib.parse import quote_plus, urlparse, parse_qs, unquote
 from urllib.request import Request, urlopen
+from xml.etree import ElementTree
 import re
 import time
 
-USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36 SosintHelper/1.2"
+USER_AGENT = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36"
 PLATFORMS = {
     "GitHub": "github.com", "Reddit": "reddit.com", "Instagram": "instagram.com",
     "TikTok": "tiktok.com", "X": "x.com", "YouTube": "youtube.com",
@@ -18,67 +20,45 @@ PLATFORMS = {
 
 
 class _SearchParser(HTMLParser):
-    """Extract result anchors by their classes, independent of card nesting."""
+    """Extract DuckDuckGo result anchors without depending on result-card nesting."""
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.items: list[dict[str, str]] = []
-        self.link: str | None = None
-        self.link_text: list[str] = []
-        self.link_depth = 0
-        self.snippet_depth = 0
-        self.snippet_tag: str | None = None
-        self.snippet_text: list[str] = []
-        self.pending: dict[str, str] | None = None
+        self.capture: str | None = None
+        self.depth = 0
+        self.href = ""
+        self.text: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        a = dict(attrs)
-        classes = set((a.get("class") or "").split())
-        if tag == "a" and classes.intersection({"result__a", "result-link", "result__url"}):
-            self.link = a.get("href") or ""
-            self.link_text = []
-            self.link_depth = 1
-        elif self.link_depth:
-            if tag not in {"br", "img", "meta", "input"}:
-                self.link_depth += 1
-        if classes.intersection({"result__snippet", "result-snippet", "result__description"}):
-            self.snippet_depth = 1
-            self.snippet_tag = tag
-            self.snippet_text = []
-        elif self.snippet_depth and tag not in {"br", "img", "meta", "input"}:
-            self.snippet_depth += 1
+        attrs_dict = dict(attrs)
+        classes = set((attrs_dict.get("class") or "").split())
+        if tag == "a" and classes.intersection({"result__a", "result-link"}):
+            self.capture = "title"
+            self.depth = 1
+            self.href = attrs_dict.get("href") or ""
+            self.text = []
+        elif self.capture and tag not in {"br", "img", "meta", "input"}:
+            self.depth += 1
 
     def handle_data(self, data: str) -> None:
-        if self.link_depth:
-            self.link_text.append(data)
-        if self.snippet_depth:
-            self.snippet_text.append(data)
+        if self.capture == "title":
+            self.text.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if self.link_depth:
-            if tag == "a" and self.link_depth == 1:
-                title = " ".join("".join(self.link_text).split())
-                url = _clean_url(self.link or "")
+        if self.capture == "title":
+            if tag == "a" and self.depth == 1:
+                title = " ".join("".join(self.text).split())
+                url = _clean_url(self.href)
                 if title and url:
-                    self.pending = {"title": title, "url": url, "snippet": ""}
-                    self.items.append(self.pending)
-                self.link = None
-                self.link_depth = 0
-                self.link_text = []
+                    self.items.append({"title": title, "url": url, "snippet": ""})
+                self.capture = None
+                self.depth = 0
             else:
-                self.link_depth = max(1, self.link_depth - 1)
-        if self.snippet_depth:
-            if tag == self.snippet_tag and self.snippet_depth == 1:
-                snippet = " ".join("".join(self.snippet_text).split())
-                if self.items and not self.items[-1]["snippet"]:
-                    self.items[-1]["snippet"] = snippet
-                self.snippet_depth = 0
-                self.snippet_tag = None
-            else:
-                self.snippet_depth = max(1, self.snippet_depth - 1)
+                self.depth = max(1, self.depth - 1)
 
 
 def _clean_url(value: str) -> str:
-    value = unquote(value.strip())
+    value = unescape(unquote(value.strip()))
     if value.startswith("//"):
         value = "https:" + value
     parsed = urlparse(value)
@@ -87,9 +67,46 @@ def _clean_url(value: str) -> str:
         parsed = urlparse(value)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         return ""
-    if parsed.netloc.endswith("duckduckgo.com"):
+    if parsed.netloc.endswith("duckduckgo.com") or parsed.netloc.endswith("bing.com"):
         return ""
     return value
+
+
+def _fetch(url: str, accept: str = "text/html,application/xhtml+xml,application/rss+xml") -> str:
+    request = Request(url, headers={
+        "User-Agent": USER_AGENT,
+        "Accept": accept,
+        "Accept-Language": "en-US,en;q=0.9,ru;q=0.7",
+        "Cache-Control": "no-cache",
+    })
+    with urlopen(request, timeout=18) as response:
+        body = response.read()
+        charset = response.headers.get_content_charset() or "utf-8"
+    return body.decode(charset, errors="replace")
+
+
+def _search_duckduckgo(query: str, endpoint: str) -> list[dict[str, str]]:
+    html = _fetch(endpoint + quote_plus(query))
+    parser = _SearchParser()
+    parser.feed(html)
+    return _dedupe(parser.items, 20)
+
+
+def _search_bing_rss(query: str) -> list[dict[str, str]]:
+    """Bing RSS is XML, so it does not depend on a fragile HTML layout."""
+    xml_text = _fetch(
+        "https://www.bing.com/search?format=rss&q=" + quote_plus(query),
+        "application/rss+xml,application/xml,text/xml,*/*",
+    )
+    root = ElementTree.fromstring(xml_text)
+    results: list[dict[str, str]] = []
+    for item in root.findall(".//item"):
+        title = " ".join(unescape(item.findtext("title") or "").split())
+        url = _clean_url(item.findtext("link") or "")
+        snippet = " ".join(unescape(item.findtext("description") or "").split())
+        if title and url:
+            results.append({"title": title, "url": url, "snippet": snippet})
+    return _dedupe(results, 20)
 
 
 def search_public_web(query: str, limit: int = 8) -> list[dict[str, str]]:
@@ -97,32 +114,21 @@ def search_public_web(query: str, limit: int = 8) -> list[dict[str, str]]:
     if not query:
         raise ValueError("Введите поисковый запрос.")
     limit = max(1, min(int(limit), 20))
-    endpoints = [
-        "https://html.duckduckgo.com/html/?q=" + quote_plus(query),
-        "https://lite.duckduckgo.com/lite/?q=" + quote_plus(query),
+    providers = [
+        ("DuckDuckGo HTML", lambda: _search_duckduckgo(query, "https://html.duckduckgo.com/html/?q=")),
+        ("DuckDuckGo Lite", lambda: _search_duckduckgo(query, "https://lite.duckduckgo.com/lite/?q=")),
+        ("Bing RSS", lambda: _search_bing_rss(query)),
     ]
-    last_error: Exception | None = None
-    for url in endpoints:
+    errors: list[str] = []
+    for name, search in providers:
         try:
-            req = Request(url, headers={
-                "User-Agent": USER_AGENT,
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "en-US,en;q=0.8",
-            })
-            with urlopen(req, timeout=18) as response:
-                html = response.read().decode("utf-8", errors="replace")
-            parser = _SearchParser()
-            parser.feed(html)
-            results = _dedupe(parser.items, limit)
+            results = search()
             if results:
-                return results
-            # Empty parse can mean an anti-bot page; try the alternate endpoint.
-            last_error = RuntimeError("Поисковик не вернул распознаваемые результаты.")
+                return results[:limit]
+            errors.append(f"{name}: поисковик вернул 0 распознанных ссылок")
         except Exception as exc:
-            last_error = exc
-    if last_error:
-        raise RuntimeError(f"Поиск временно недоступен: {last_error}") from last_error
-    return []
+            errors.append(f"{name}: {type(exc).__name__}: {exc}")
+    raise RuntimeError("Все поисковики недоступны или вернули пустой ответ. " + " | ".join(errors))
 
 
 def _dedupe(items: Iterable[dict[str, str]], limit: int) -> list[dict[str, str]]:
@@ -142,7 +148,7 @@ def search_username(username: str, limit: int = 15) -> list[dict[str, str]]:
     handle = username.strip().lstrip("@")
     if not re.fullmatch(r"[A-Za-z0-9._-]{2,40}", handle):
         raise ValueError("Username: 2–40 символов, буквы, цифры, точка, _ или -.")
-    queries = [f'"{handle}" profile'] + [f'site:{domain} {handle}' for domain in PLATFORMS.values()]
+    queries = [f'"{handle}" profile'] + [f"site:{domain} {handle}" for domain in PLATFORMS.values()]
     return _search_many(queries, limit)
 
 
@@ -150,7 +156,6 @@ def search_telegram_public(query: str, limit: int = 12) -> list[dict[str, str]]:
     query = query.strip()
     if not query:
         raise ValueError("Укажи название канала, группы или ключевое слово.")
-    # No exact-phrase quotes: search engines often index Telegram titles as separate terms.
     queries = [
         f"site:t.me {query}",
         f"site:telegram.me {query}",
@@ -159,9 +164,10 @@ def search_telegram_public(query: str, limit: int = 12) -> list[dict[str, str]]:
     found = _search_many(queries, limit * 2)
     telegram = [
         item for item in found
-        if (urlparse(item["url"]).hostname or "").lower() in {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
+        if (urlparse(item["url"]).hostname or "").lower() in {
+            "t.me", "www.t.me", "telegram.me", "www.telegram.me"
+        }
     ]
-    # If the index returns directory pages rather than t.me URLs, retain those clearly labelled as Telegram.
     return _dedupe(telegram or [
         item for item in found
         if "telegram" in (item["title"] + " " + item["url"]).lower()
@@ -177,17 +183,15 @@ def search_mentions(query: str, limit: int = 12) -> list[dict[str, str]]:
 
 def _search_many(queries: list[str], limit: int) -> list[dict[str, str]]:
     collected: list[dict[str, str]] = []
-    successful_queries = 0
     errors: list[str] = []
     with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
         futures = [pool.submit(search_public_web, q, min(limit, 8)) for q in queries]
         for future in as_completed(futures):
             try:
                 collected.extend(future.result())
-                successful_queries += 1
             except Exception as exc:
                 errors.append(str(exc))
-    if successful_queries == 0 and errors:
+    if not collected and errors:
         raise RuntimeError("Все поисковые запросы завершились ошибкой. " + errors[0])
     return _dedupe(collected, limit)
 
