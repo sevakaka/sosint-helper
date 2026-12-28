@@ -177,13 +177,18 @@ def search_mentions(query: str, limit: int = 12) -> list[dict[str, str]]:
 
 def _search_many(queries: list[str], limit: int) -> list[dict[str, str]]:
     collected: list[dict[str, str]] = []
+    successful_queries = 0
+    errors: list[str] = []
     with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
         futures = [pool.submit(search_public_web, q, min(limit, 8)) for q in queries]
         for future in as_completed(futures):
             try:
                 collected.extend(future.result())
-            except Exception:
-                continue
+                successful_queries += 1
+            except Exception as exc:
+                errors.append(str(exc))
+    if successful_queries == 0 and errors:
+        raise RuntimeError("Все поисковые запросы завершились ошибкой. " + errors[0])
     return _dedupe(collected, limit)
 
 
