@@ -153,25 +153,41 @@ def search_username(username: str, limit: int = 15) -> list[dict[str, str]]:
 
 
 def search_telegram_public(query: str, limit: int = 12) -> list[dict[str, str]]:
+    """Find relevant public Telegram pages; reject generic Telegram landing pages."""
     query = query.strip()
     if not query:
         raise ValueError("Укажи название канала, группы или ключевое слово.")
+
+    tokens = [t.lower() for t in re.findall(r"[a-zа-яё0-9_]{3,}", query, flags=re.I)]
+    if not tokens:
+        raise ValueError("Добавь в запрос название или ключевое слово длиной от 3 символов.")
+
+    # Avoid broad queries that mostly return Telegram's own official channels.
     queries = [
         f"site:t.me {query}",
         f"site:telegram.me {query}",
-        f"Telegram channels groups {query}",
     ]
-    found = _search_many(queries, limit * 2)
-    telegram = [
-        item for item in found
-        if (urlparse(item["url"]).hostname or "").lower() in {
-            "t.me", "www.t.me", "telegram.me", "www.telegram.me"
-        }
-    ]
-    return _dedupe(telegram or [
-        item for item in found
-        if "telegram" in (item["title"] + " " + item["url"]).lower()
-    ], limit)
+    found = _search_many(queries, limit * 3)
+    telegram_hosts = {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
+    excluded_paths = {"/telegram", "/desktop", "/proxy", "/socks", "/blog", "/faq"}
+    relevant: list[dict[str, str]] = []
+
+    for item in found:
+        parsed = urlparse(item["url"])
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.rstrip("/").lower()
+        if host not in telegram_hosts or not path or path in excluded_paths:
+            continue
+        # Score actual channel title, slug and snippet against the user's terms.
+        haystack = " ".join((item.get("title", ""), path.replace("/", " "), item.get("snippet", ""))).lower()
+        matched = sum(1 for token in tokens if token in haystack)
+        if matched == 0:
+            continue
+        item = dict(item)
+        item["relevance"] = f"{matched}/{len(tokens)}"
+        relevant.append(item)
+
+    return _dedupe(relevant, limit)
 
 
 def search_mentions(query: str, limit: int = 12) -> list[dict[str, str]]:
