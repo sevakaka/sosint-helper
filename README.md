@@ -1,84 +1,37 @@
-# Sosint Helper
+# Sosint Helper Mobile
 
-Telegram-бот для базового OSINT по **публично доступным источникам**. Проект предназначен для учебных задач и законного исследования открытых данных.
+Termux-first public-source OSINT toolkit. The mobile CLI focuses on useful search workflows before GUI work.
 
-> Бот не предназначен для доступа к закрытым аккаунтам, приватным чатам, утечкам, паролям или скрытым персональным данным. Совпадение имени пользователя не доказывает, что аккаунты принадлежат одному человеку.
+## Features (1.1)
 
-## Возможности
+- `username <handle>`: searches indexed public profile pages across GitHub, Reddit, Instagram, TikTok, X, YouTube, Twitch and Telegram.
+- `telegram <query>`: searches public, indexed `t.me` pages.
+- `web <query>`: general public web search.
+- `mentions <phrase>`: exact-phrase public web search.
+- `export [file.json]`: exports the latest search as a JSON report.
+- A bare query still runs a general web search.
 
-- `/start` и `/help` — справка
-- `/username <handle>` — поиск публичных упоминаний имени пользователя в вебе
-- `/search <query>` — поиск по открытым веб-страницам
-- `/channel <public_channel>` — запрос доступных боту сведений о публичном Telegram-канале
+## Install / update in Termux
 
-## Требования
-
-- Python 3.10+
-- Telegram Bot Token от [@BotFather](https://t.me/BotFather)
-- Интернет-соединение
-
-## Установка на EndeavourOS / Arch Linux
+From the repository directory:
 
 ```bash
-sudo pacman -S --needed python python-pip tk
-git clone https://github.com/sevakaka/sosint-helper.git
-cd sosint-helper
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-cp .env.example .env
+git pull --ff-only
+bash termux/start.sh
 ```
 
-Открой `.env` и укажи токен:
+If dependencies are missing, the current Termux edition uses Python standard-library modules only.
 
-```env
-BOT_TOKEN=your_telegram_bot_token
-MAX_RESULTS=5
-```
-
-Запуск бота:
-
-```bash
-source .venv/bin/activate
-python bot.py
-```
-
-## Графический установщик
-
-Для запуска простого GUI-установщика на Linux:
-
-```bash
-python installer.py
-```
-
-Он создаёт виртуальное окружение, устанавливает зависимости, копирует `.env.example` в `.env` и позволяет открыть конфигурацию и запустить бота.
-
-## Команды
+## Examples
 
 ```text
-/username example
-/search open source intelligence
-/channel public_channel_name
+username sevakaka
+telegram linux news
+web EndeavourOS Android tools
+mentions "Sosint Helper"
+export report.json
 ```
 
-## Конфигурация
+## Scope and limitations
 
-| Переменная | Назначение | Значение по умолчанию |
-|---|---|---|
-| `BOT_TOKEN` | Токен Telegram-бота (обязателен) | — |
-| `MAX_RESULTS` | Максимум результатов на запрос (1–10) | `5` |
-
-## Безопасность и ограничения
-
-- Не публикуй токен бота и не добавляй настоящий файл `.env` в Git.
-- Если токен попал в открытый доступ, отзови его через BotFather и создай новый.
-- Поиск зависит от доступности внешней поисковой страницы; результаты нужно проверять вручную.
-- Бот не обходит авторизацию, настройки приватности или ограничения доступа.
-
-## Статус
-
-Проект находится в разработке. Внешние сервисы могут менять формат страниц и доступность.
-
-## Лицензия
-
-Лицензия пока не добавлена.
+This tool searches publicly indexed pages. It does not log into accounts, access private groups, bypass privacy settings, query leaked databases, or retrieve passwords/private contact records. Search results are leads, not identity verification. A matching handle does not prove two profiles belong to the same person. Search engine availability and indexing vary.
