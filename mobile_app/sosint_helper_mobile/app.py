@@ -82,7 +82,7 @@ class SosintHelperApp(App):
             data = search_public_web(query)
             Clock.schedule_once(lambda dt: self._show_results(data), 0)
         except Exception as exc:
-            Clock.schedule_once(lambda dt: self._show_error(str(exc)), 0)
+            Clock.schedule_once(lambda dt, error=str(exc): self._show_error(error), 0)
 
     def _show_error(self, error):
         self.search_button.disabled = False
