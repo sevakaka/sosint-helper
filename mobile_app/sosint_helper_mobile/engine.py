@@ -1,94 +1,93 @@
-"""Core OSINT search workflows limited to public, indexed sources."""
+"""Public-source OSINT search workflows."""
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Iterable
-from urllib.parse import quote_plus, urlparse, parse_qs
-from urllib.request import Request, urlopen
 from html.parser import HTMLParser
+from typing import Iterable
+from urllib.parse import quote_plus, urlparse, parse_qs, unquote
+from urllib.request import Request, urlopen
 import re
 import time
 
-
-USER_AGENT = "Mozilla/5.0 (compatible; SosintHelperMobile/1.1; +https://github.com/sevakaka/sosint-helper)"
+USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36 SosintHelper/1.2"
 PLATFORMS = {
-    "GitHub": "github.com",
-    "Reddit": "reddit.com",
-    "Instagram": "instagram.com",
-    "TikTok": "tiktok.com",
-    "X": "x.com",
-    "YouTube": "youtube.com",
-    "Twitch": "twitch.tv",
-    "Telegram": "t.me",
+    "GitHub": "github.com", "Reddit": "reddit.com", "Instagram": "instagram.com",
+    "TikTok": "tiktok.com", "X": "x.com", "YouTube": "youtube.com",
+    "Twitch": "twitch.tv", "Telegram": "t.me",
 }
 
 
-class _DuckParser(HTMLParser):
-    """Extract DDG HTML result cards while tolerating nested markup."""
+class _SearchParser(HTMLParser):
+    """Extract result anchors by their classes, independent of card nesting."""
     def __init__(self) -> None:
-        super().__init__()
+        super().__init__(convert_charrefs=True)
         self.items: list[dict[str, str]] = []
-        self.depth = 0
-        self.title_depth = 0
+        self.link: str | None = None
+        self.link_text: list[str] = []
+        self.link_depth = 0
         self.snippet_depth = 0
-        self.title: list[str] = []
-        self.snippet: list[str] = []
-        self.url = ""
+        self.snippet_tag: str | None = None
+        self.snippet_text: list[str] = []
+        self.pending: dict[str, str] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         a = dict(attrs)
-        classes = (a.get("class") or "").split()
-        if self.depth == 0 and ("result" in classes or "web-result" in classes):
-            self.depth = 1
-            self.title, self.snippet, self.url = [], [], ""
-        elif self.depth:
-            if tag in ("div", "article", "section"):
-                self.depth += 1
-            if tag == "a" and "result__a" in classes:
-                self.title_depth = 1
-                self.url = a.get("href") or ""
-            elif self.title_depth and tag in ("b", "strong", "span"):
-                self.title_depth += 1
-            if "result__snippet" in classes:
-                self.snippet_depth = 1
-            elif self.snippet_depth and tag in ("b", "strong", "span"):
-                self.snippet_depth += 1
+        classes = set((a.get("class") or "").split())
+        if tag == "a" and classes.intersection({"result__a", "result-link", "result__url"}):
+            self.link = a.get("href") or ""
+            self.link_text = []
+            self.link_depth = 1
+        elif self.link_depth:
+            if tag not in {"br", "img", "meta", "input"}:
+                self.link_depth += 1
+        if classes.intersection({"result__snippet", "result-snippet", "result__description"}):
+            self.snippet_depth = 1
+            self.snippet_tag = tag
+            self.snippet_text = []
+        elif self.snippet_depth and tag not in {"br", "img", "meta", "input"}:
+            self.snippet_depth += 1
 
     def handle_data(self, data: str) -> None:
-        if self.title_depth:
-            self.title.append(data)
+        if self.link_depth:
+            self.link_text.append(data)
         if self.snippet_depth:
-            self.snippet.append(data)
+            self.snippet_text.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if self.title_depth:
-            if tag == "a" and self.title_depth == 1:
-                self.title_depth = 0
-            elif tag in ("b", "strong", "span"):
-                self.title_depth = max(1, self.title_depth - 1)
-        if self.snippet_depth:
-            if tag in ("div", "span") and self.snippet_depth == 1:
-                self.snippet_depth = 0
-            elif tag in ("b", "strong", "span"):
-                self.snippet_depth = max(1, self.snippet_depth - 1)
-        if self.depth and tag in ("div", "article", "section"):
-            self.depth -= 1
-            if self.depth == 0:
-                title = " ".join("".join(self.title).split())
-                snippet = " ".join("".join(self.snippet).split())
-                url = _clean_url(self.url)
+        if self.link_depth:
+            if tag == "a" and self.link_depth == 1:
+                title = " ".join("".join(self.link_text).split())
+                url = _clean_url(self.link or "")
                 if title and url:
-                    self.items.append({"title": title, "url": url, "snippet": snippet})
+                    self.pending = {"title": title, "url": url, "snippet": ""}
+                    self.items.append(self.pending)
+                self.link = None
+                self.link_depth = 0
+                self.link_text = []
+            else:
+                self.link_depth = max(1, self.link_depth - 1)
+        if self.snippet_depth:
+            if tag == self.snippet_tag and self.snippet_depth == 1:
+                snippet = " ".join("".join(self.snippet_text).split())
+                if self.items and not self.items[-1]["snippet"]:
+                    self.items[-1]["snippet"] = snippet
+                self.snippet_depth = 0
+                self.snippet_tag = None
+            else:
+                self.snippet_depth = max(1, self.snippet_depth - 1)
 
 
 def _clean_url(value: str) -> str:
+    value = unquote(value.strip())
     if value.startswith("//"):
         value = "https:" + value
     parsed = urlparse(value)
     if "duckduckgo.com" in parsed.netloc and parsed.path.startswith("/l/"):
         value = parse_qs(parsed.query).get("uddg", [value])[0]
-    parsed = urlparse(value)
+        parsed = urlparse(value)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    if parsed.netloc.endswith("duckduckgo.com"):
         return ""
     return value
 
@@ -98,73 +97,100 @@ def search_public_web(query: str, limit: int = 8) -> list[dict[str, str]]:
     if not query:
         raise ValueError("Введите поисковый запрос.")
     limit = max(1, min(int(limit), 20))
-    url = "https://html.duckduckgo.com/html/?q=" + quote_plus(query)
-    req = Request(url, headers={"User-Agent": USER_AGENT})
-    with urlopen(req, timeout=18) as response:
-        html = response.read().decode("utf-8", errors="replace")
-    parser = _DuckParser()
-    parser.feed(html)
-    return parser.items[:limit]
+    endpoints = [
+        "https://html.duckduckgo.com/html/?q=" + quote_plus(query),
+        "https://lite.duckduckgo.com/lite/?q=" + quote_plus(query),
+    ]
+    last_error: Exception | None = None
+    for url in endpoints:
+        try:
+            req = Request(url, headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "text/html,application/xhtml+xml",
+                "Accept-Language": "en-US,en;q=0.8",
+            })
+            with urlopen(req, timeout=18) as response:
+                html = response.read().decode("utf-8", errors="replace")
+            parser = _SearchParser()
+            parser.feed(html)
+            results = _dedupe(parser.items, limit)
+            if results:
+                return results
+            # Empty parse can mean an anti-bot page; try the alternate endpoint.
+            last_error = RuntimeError("Поисковик не вернул распознаваемые результаты.")
+        except Exception as exc:
+            last_error = exc
+    if last_error:
+        raise RuntimeError(f"Поиск временно недоступен: {last_error}") from last_error
+    return []
 
 
-def _merge(results: Iterable[dict[str, str]], limit: int) -> list[dict[str, str]]:
+def _dedupe(items: Iterable[dict[str, str]], limit: int) -> list[dict[str, str]]:
     seen: set[str] = set()
-    merged: list[dict[str, str]] = []
-    for item in results:
+    output: list[dict[str, str]] = []
+    for item in items:
         url = item.get("url", "")
-        if not url or url in seen:
-            continue
-        seen.add(url)
-        merged.append(item)
-        if len(merged) >= limit:
-            break
-    return merged
+        if url and url not in seen:
+            seen.add(url)
+            output.append(item)
+            if len(output) >= limit:
+                break
+    return output
 
 
 def search_username(username: str, limit: int = 15) -> list[dict[str, str]]:
-    """Find indexed public pages mentioning a handle; results are candidates, not identity proof."""
     handle = username.strip().lstrip("@")
     if not re.fullmatch(r"[A-Za-z0-9._-]{2,40}", handle):
-        raise ValueError("Username должен содержать 2–40 символов: буквы, цифры, точку, _ или -.")
-    queries = [f'"{handle}" username profile'] + [
-        f'site:{domain} "{handle}"' for domain in PLATFORMS.values()
-    ]
+        raise ValueError("Username: 2–40 символов, буквы, цифры, точка, _ или -.")
+    queries = [f'"{handle}" profile'] + [f'site:{domain} {handle}' for domain in PLATFORMS.values()]
     return _search_many(queries, limit)
 
 
 def search_telegram_public(query: str, limit: int = 12) -> list[dict[str, str]]:
-    """Search only publicly indexed Telegram pages on t.me."""
     query = query.strip()
     if not query:
         raise ValueError("Укажи название канала, группы или ключевое слово.")
-    return search_public_web(f'site:t.me "{query}"', limit)
+    # No exact-phrase quotes: search engines often index Telegram titles as separate terms.
+    queries = [
+        f"site:t.me {query}",
+        f"site:telegram.me {query}",
+        f"Telegram channels groups {query}",
+    ]
+    found = _search_many(queries, limit * 2)
+    telegram = [
+        item for item in found
+        if (urlparse(item["url"]).hostname or "").lower() in {"t.me", "www.t.me", "telegram.me", "www.telegram.me"}
+    ]
+    # If the index returns directory pages rather than t.me URLs, retain those clearly labelled as Telegram.
+    return _dedupe(telegram or [
+        item for item in found
+        if "telegram" in (item["title"] + " " + item["url"]).lower()
+    ], limit)
 
 
 def search_mentions(query: str, limit: int = 12) -> list[dict[str, str]]:
-    """Search open-web mentions of a phrase or project."""
-    return search_public_web(f'"{query.strip()}"', limit)
+    query = query.strip()
+    if not query:
+        raise ValueError("Укажи фразу для поиска.")
+    return search_public_web(f'"{query}"', limit)
 
 
 def _search_many(queries: list[str], limit: int) -> list[dict[str, str]]:
     collected: list[dict[str, str]] = []
-    # A small worker pool speeds up independent public search queries.
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        futures = [pool.submit(search_public_web, q, min(limit, 5)) for q in queries]
+    with ThreadPoolExecutor(max_workers=min(4, len(queries))) as pool:
+        futures = [pool.submit(search_public_web, q, min(limit, 8)) for q in queries]
         for future in as_completed(futures):
             try:
                 collected.extend(future.result())
             except Exception:
                 continue
-    return _merge(collected, limit)
+    return _dedupe(collected, limit)
 
 
 def build_report(kind: str, query: str, results: list[dict[str, str]]) -> dict:
     return {
-        "app": "Sosint Helper Mobile",
-        "report_version": 1,
-        "created_unix": int(time.time()),
-        "search_type": kind,
-        "query": query,
+        "app": "Sosint Helper Mobile", "report_version": 1,
+        "created_unix": int(time.time()), "search_type": kind, "query": query,
         "result_count": len(results),
         "notice": "Только публично индексируемые источники. Совпадения не подтверждают личность или владение аккаунтом.",
         "results": results,
